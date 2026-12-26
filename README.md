@@ -4,6 +4,10 @@
 
 [Quick start](#quick-start) · [Connect My Drive](#connect-my-drive) · [Recover a backup](#publication-recovery) · [Architecture and release gates](docs/architecture.md)
 
+[![Cairndrive terminal overview showing vault, media and work partitions, mount status and keyboard controls](docs/tui-overview.png)](docs/tui-overview.png)
+
+*Sample profile with no active mounts. Select the image to view it at full resolution.*
+
 > [!WARNING]
 > **Experimental storage.** Try the interface offline, then test with disposable files in a separate My Drive folder. The mount cannot rename files or remove directories. Real Drive remount and restore checks are still open. Keep an independent copy of your data.
 
