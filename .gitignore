@@ -1,0 +1,11 @@
+/target
+/.superpowers
+/docs/superpowers/
+/.opencode/
+**/*.rs.bk
+*.log
+.DS_Store
+rclone.conf
+*.key
+*.json
+!examples/*.json

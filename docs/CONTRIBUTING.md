@@ -13,6 +13,7 @@ Use stable Rust with Cargo and a system linker. From the source root:
 ```sh
 cargo build --locked --release --bin cairndrive
 ./target/release/cairndrive --version
+cargo fmt --all -- --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 ```
@@ -31,4 +32,4 @@ Keep changes focused. Describe the behavior, tests and any effect on existing pr
 
 On Linux x86_64 or aarch64, run `bash scripts/package-linux.sh`. Test the archive using `bash install.sh --offline` from the extracted directory with a disposable home directory. Check that the installer version matches `Cargo.toml`. Publish only the installer, archive and matching SHA-256 file for the tested platform.
 
-Contributions are licensed under the [Apache License 2.0](LICENSE).
+Contributions are licensed under the [Apache License 2.0](../LICENSE).

@@ -1,5 +1,11 @@
 # Cairndrive
 
+[![CI](https://github.com/NirussVn0/cairndrive/actions/workflows/ci.yml/badge.svg)](https://github.com/NirussVn0/cairndrive/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue?style=flat-square)](https://github.com/NirussVn0/cairndrive/releases/tag/v0.1.0)
+[![Rust](https://img.shields.io/badge/rust-stable%20(2021)-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green?style=flat-square)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Linux-lightgrey?style=flat-square&logo=linux)](#quick-start)
+
 **Google Drive mounts and encrypted snapshots for Linux.** One Rust executable, `cairndrive`, provides a CLI, a terminal interface and a read-only local dashboard. You do not need `rclone` or `restic`.
 
 [Quick start](#quick-start) · [Connect My Drive](#connect-my-drive) · [Recover a backup](#publication-recovery) · [Architecture and release gates](docs/architecture.md)
@@ -203,4 +209,4 @@ The dashboard is read-only and binds to loopback. Forward its port over SSH for 
 
 ## Project
 
-[Architecture](docs/architecture.md) · [Contributing and building from source](docs/CONTRIBUTING.md) · [Apache License 2.0](docs/LICENSE)
+[Architecture](docs/architecture.md) · [Contributing and building from source](docs/CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache License 2.0](LICENSE)
