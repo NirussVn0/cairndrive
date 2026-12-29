@@ -1,6 +1,6 @@
 use crate::{
     auth_plan::build_auth_plan,
-    cache::{inspect_cache, PruneReport},
+    cache::{inspect_cache, CacheReport, PruneReport},
     config::{AppConfig, PartitionMode},
     runner::{CommandOutput, CommandRunner},
 };
@@ -125,6 +125,16 @@ impl OpsEngine {
         crate::cache::prune_cache(&cfg.cache.dir, max_age_hours, dry_run)
     }
     pub fn doctor(&self, cfg: &AppConfig, config_path: &Path) -> DoctorReport {
+        let cache = inspect_cache(&cfg.cache.dir, cfg.cache.max_size_gib);
+        self.doctor_with_cache(cfg, config_path, cache.as_ref().ok())
+    }
+
+    pub(crate) fn doctor_with_cache(
+        &self,
+        cfg: &AppConfig,
+        config_path: &Path,
+        cache: Option<&CacheReport>,
+    ) -> DoctorReport {
         let mut checks = Vec::new();
         let mut add = |name: &str, ok: bool, detail: String, hint: &str| {
             checks.push(DoctorCheck {
@@ -176,8 +186,8 @@ impl OpsEngine {
             "FUSE mount helper".into(),
             "Install fusermount3",
         );
-        match inspect_cache(&cfg.cache.dir, cfg.cache.max_size_gib) {
-            Ok(report) => add(
+        match cache {
+            Some(report) => add(
                 "cache",
                 !report.over_budget,
                 format!(
@@ -186,7 +196,7 @@ impl OpsEngine {
                 ),
                 "Preserve pending writes and free disk space",
             ),
-            Err(_) => add(
+            None => add(
                 "cache",
                 false,
                 "unavailable".into(),
@@ -204,6 +214,30 @@ impl OpsEngine {
 mod tests {
     use super::*;
     use crate::runner::MockRunner;
+    #[test]
+    fn doctor_uses_supplied_cache_observation_even_when_directory_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = AppConfig::default_for_home(dir.path());
+        let path = dir.path().join("config.toml");
+        let engine = OpsEngine::new(Arc::new(MockRunner::default()));
+        std::fs::create_dir_all(&cfg.cache.dir).unwrap();
+        let file = cfg.cache.dir.join("item");
+        std::fs::write(&file, b"1234").unwrap();
+        let cache = inspect_cache(&cfg.cache.dir, 0).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let check = |report| {
+            engine
+                .doctor_with_cache(&cfg, &path, report)
+                .checks
+                .into_iter()
+                .find(|check| check.name == "cache")
+                .unwrap()
+        };
+        let observed = check(Some(&cache));
+        assert!(!observed.ok);
+        assert_eq!(observed.detail, "4 bytes in 1 files");
+        assert_eq!(check(None).detail, "unavailable");
+    }
     #[test]
     fn doctor_checks_only_the_selected_configs_token() {
         let dir = tempfile::tempdir().unwrap();

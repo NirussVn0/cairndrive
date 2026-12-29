@@ -57,6 +57,29 @@ For a separate profile, put `--config /absolute/path/to/config.toml` before **ev
 
 **Upgrading from `gdrive-hdd`?** Stop old services and preserve the original profile, cache and journals. Keep using the original file with `cairndrive --config /absolute/path/to/config.toml` so its token and journal paths remain unchanged. New profiles use different default folders. Do not run both versions against the same storage.
 
+## Named backups and terminal settings (source build)
+
+The v0.1.0 download predates these commands. Build from this checkout with `cargo build --locked --release --bin cairndrive` and use `./target/release/cairndrive`. Install the binary at its permanent path before applying a timer. Keep the profile and staging area on private local storage.
+
+1. Run `cairndrive tui` and press **6** or **s**. Press **l** to rename the profile. A label does not move files, change the OAuth account or rename remote folders.
+2. Press **n**, enter a permanent job ID, then choose **p** for a Git root, **d** for a directory, **a** for agent files or **h** for Harmer. Inside the editor, **n** edits the job name, **t** sets a local daily time or `off` and **x** removes the selected path. Press **s**, read the review with **j**, then **y** to save. **Esc** cancels.
+3. Outside the editor press **p** to preview without Drive writes. Create any missing local mount directories. [Connect My Drive](#connect-my-drive), prepare the [private backup key](#native-backups-and-restore) and make sure the repository is an owned, unshared folder. Press **b** to bind the account, folder and key. Use a new job for a different destination.
+4. Press **R** to upload and compare a complete restore before recording success. Press **h** for history, **v** to verify a snapshot or **o** to unpack a named backup into a new directory under a private parent. Use the original CLI restore for unpacked directory snapshots.
+5. Press **t** outside the editor to apply a reviewed time after a verified run. **i** reports the actual systemd state. Enabling a persistent timer does not start it immediately. Follow the printed start command only when ready for a possible catch-up run. Changing the selection or time invalidates the earlier approval. Set the time to `off` and apply again to disable. Existing agent automation is not replaced.
+
+Use `cairndrive backup jobs` to list IDs. For a job named `work`:
+
+```sh
+cairndrive backup preview work
+cairndrive backup bind work
+cairndrive backup run --job work
+cairndrive backup status work
+```
+
+A code job reads current tracked working-tree files, not Git history. **u** opts into nonignored untracked files. Links, submodules, LFS pointers, common credentials and build directories may be skipped. Filters are not a secret scanner. Review the selection before upload. Named jobs use preset filters, not raw `backup.excludes`. Restore with `cairndrive backup restore SNAPSHOT_ID --unpack --destination NEW_PATH`. The numbered project and directory labels follow the order in the preview.
+
+The agent preset selects OMP agent definitions, commands, rules, skills and memories plus shared, Claude and Codex skills. Harmer is a separate opt-in preset. Even a preview performs a local SQLite export and checks the wiki. It requires the supported local Harmer container layout, Docker, the existing `busybox:musl` image, host SQLite CLI and x86_64 glibc loader. Other jobs do not require Docker. A job stages plaintext privately, packs it with zstd, then uses the existing encrypted repository. Keep room for the pack, its restored copy and extracted files. Interrupted runs can leave private staging data; never delete a pending journal.
+
 ## What can I do now?
 
 | Goal | Start here | What you need |

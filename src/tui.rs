@@ -1,3 +1,6 @@
+mod backup;
+mod worker;
+
 use crate::{
     auth_plan::{build_auth_plan, AuthSetupPlan},
     cache::{inspect_cache, CacheReport},
@@ -7,7 +10,10 @@ use crate::{
 };
 use crossterm::{
     cursor::{Hide, Show},
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{
+        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+        KeyModifiers,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -16,7 +22,7 @@ use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Row, Table, TableState, Tabs, Wrap},
+    widgets::{Block, Borders, Paragraph, Row, Table, TableState, Tabs, Wrap},
     Frame, Terminal,
 };
 use std::{
@@ -34,15 +40,17 @@ pub enum Tab {
     Backup,
     AuthPlan,
     Doctor,
+    Settings,
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [
+    const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::Cache,
         Tab::Backup,
         Tab::AuthPlan,
         Tab::Doctor,
+        Tab::Settings,
     ];
 
     fn index(self) -> usize {
@@ -52,6 +60,7 @@ impl Tab {
             Tab::Backup => 2,
             Tab::AuthPlan => 3,
             Tab::Doctor => 4,
+            Tab::Settings => 5,
         }
     }
 
@@ -70,6 +79,7 @@ impl Tab {
             Tab::Backup => "Backup",
             Tab::AuthPlan => "Auth",
             Tab::Doctor => "Doctor",
+            Tab::Settings => "Settings",
         }
     }
 }
@@ -151,6 +161,7 @@ pub struct TuiApp {
     config_path: PathBuf,
     systemd_dir: PathBuf,
     display_paths: [String; 2],
+    backup: backup::Desk,
 }
 
 impl TuiApp {
@@ -193,7 +204,7 @@ impl TuiApp {
             Err(_) => (None, Some("Cache information is unavailable".into())),
         };
         // Collect diagnostics against the real config, then retain only safe details.
-        let mut doctor = engine.doctor(cfg, &config_path);
+        let mut doctor = engine.doctor_with_cache(cfg, &config_path, cache.as_ref());
         for check in &mut doctor.checks {
             check.name = redact_text(cfg, &check.name);
             check.detail = redact_text(cfg, &check.detail);
@@ -225,6 +236,7 @@ impl TuiApp {
             auth_plan,
             auth_scroll: 0,
             auth_at_end: Cell::new(false),
+            backup: backup::Desk::load(&config_path, cfg),
             config_path,
             systemd_dir,
             display_paths,
@@ -232,14 +244,21 @@ impl TuiApp {
     }
 
     pub fn refresh(&mut self, runner: Arc<dyn CommandRunner>) {
-        match AppConfig::load(&self.config_path) {
-            Ok(cfg) => {
-                let mut refreshed = Self::new(
-                    &cfg,
-                    self.config_path.clone(),
-                    self.systemd_dir.clone(),
-                    runner,
-                );
+        let refreshed = AppConfig::load(&self.config_path).map(|cfg| {
+            Self::new(
+                &cfg,
+                self.config_path.clone(),
+                self.systemd_dir.clone(),
+                runner,
+            )
+        });
+        self.apply_refresh(refreshed);
+    }
+
+    fn apply_refresh(&mut self, result: Result<Self, ConfigError>) {
+        self.backup.busy = false;
+        match result {
+            Ok(mut refreshed) => {
                 refreshed.active_tab = self.active_tab;
                 refreshed.selected_partition = self
                     .selected_partition
@@ -256,6 +275,7 @@ impl TuiApp {
                 // Without the original configuration, old mount observations cannot be refreshed safely.
                 self.mounts_available = false;
                 self.doctor_stale = true;
+                self.backup.unavailable = true;
                 self.status_message = match err {
                     ConfigError::Io(_) => "Config reload failed (I/O error); keeping previous configuration",
                     ConfigError::Parse(_) => "Config reload failed (invalid TOML); keeping previous configuration",
@@ -272,12 +292,24 @@ impl TuiApp {
 }
 
 pub fn handle_key(app: &mut TuiApp, code: KeyCode) -> bool {
+    if matches!(app.active_tab, Tab::Backup | Tab::Settings)
+        && app.backup.key(
+            code,
+            app.active_tab,
+            &app.display_paths[0],
+            &app.config.backup.repo_folder,
+        )
+    {
+        return false;
+    }
+    let previous = app.active_tab;
     match code {
         KeyCode::Char('1') => app.active_tab = Tab::Overview,
         KeyCode::Char('2') => app.active_tab = Tab::Cache,
         KeyCode::Char('3') => app.active_tab = Tab::Backup,
         KeyCode::Char('4') => app.active_tab = Tab::AuthPlan,
         KeyCode::Char('5') => app.active_tab = Tab::Doctor,
+        KeyCode::Char('6' | 's') => app.active_tab = Tab::Settings,
         KeyCode::Tab | KeyCode::Right => app.active_tab = app.active_tab.next(),
         KeyCode::BackTab | KeyCode::Left => app.active_tab = app.active_tab.prev(),
         KeyCode::Char('j') | KeyCode::Down if app.active_tab == Tab::AuthPlan => {
@@ -296,14 +328,40 @@ pub fn handle_key(app: &mut TuiApp, code: KeyCode) -> bool {
         KeyCode::Char('k') | KeyCode::Up => {
             app.selected_partition = app.selected_partition.saturating_sub(1);
         }
-        KeyCode::Char('q') | KeyCode::Esc => return true,
+        KeyCode::Char('q') | KeyCode::Esc => return !app.backup.busy,
         _ => {}
+    }
+    if previous != app.active_tab {
+        app.backup.scroll.set(0);
     }
     false
 }
 
 pub fn draw(frame: &mut Frame, app: &TuiApp) {
     let area = frame.area();
+    if area.width < 74 || area.height < 16 {
+        let [top, body, footer] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} {}  Tab: next  3 Backup  6 Settings",
+                app.active_tab.index() + 1,
+                app.active_tab.title()
+            ))
+            .style(Style::default().fg(Color::Cyan)),
+            top,
+        );
+        draw_body(frame, body, app);
+        frame.render_widget(
+            Paragraph::new(app.footer()).style(Style::default().fg(Color::Yellow)),
+            footer,
+        );
+        return;
+    }
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -322,7 +380,8 @@ pub fn draw(frame: &mut Frame, app: &TuiApp) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
-            "  remote: {}  partitions: {}",
+            "  {}  remote: {}  partitions: {}",
+            app.backup.label(),
             app.config.auth.remote_name,
             app.partitions.len()
         )),
@@ -344,24 +403,34 @@ pub fn draw(frame: &mut Frame, app: &TuiApp) {
         );
     frame.render_widget(tabs, chunks[1]);
 
-    match app.active_tab {
-        Tab::Overview => draw_overview(frame, chunks[2], app),
-        Tab::Cache => draw_cache(frame, chunks[2], app),
-        Tab::Backup => draw_backup(frame, chunks[2], app),
-        Tab::AuthPlan => draw_auth_plan(frame, chunks[2], app),
-        Tab::Doctor => draw_doctor(frame, chunks[2], app),
-    }
-
-    let footer_text = vec![
-        Line::from(if app.active_tab == Tab::AuthPlan {
-            "1-5/Tab: switch  j/k: scroll  r: refresh  q: quit"
-        } else {
-            "1-5/Tab: switch  j/k: select  r: refresh  q: quit"
-        }),
+    draw_body(frame, chunks[2], app);
+    let footer = Paragraph::new(vec![
+        Line::from(app.footer()),
         Line::from(format!("Status: {}", app.status_message)),
-    ];
-    let footer = Paragraph::new(footer_text).style(Style::default().fg(Color::DarkGray));
+    ]);
     frame.render_widget(footer, chunks[3]);
+}
+
+impl TuiApp {
+    fn footer(&self) -> &str {
+        if self.backup.busy {
+            return &self.status_message;
+        }
+        if matches!(self.active_tab, Tab::Backup | Tab::Settings) {
+            return self.backup.hint();
+        }
+        "1-6/Tab: switch  j/k: move  s: settings  r: refresh  q: quit"
+    }
+}
+
+fn draw_body(frame: &mut Frame, area: Rect, app: &TuiApp) {
+    match app.active_tab {
+        Tab::Overview => draw_overview(frame, area, app),
+        Tab::Cache => draw_cache(frame, area, app),
+        Tab::Backup | Tab::Settings => app.backup.draw(frame, area, app),
+        Tab::AuthPlan => draw_auth_plan(frame, area, app),
+        Tab::Doctor => draw_doctor(frame, area, app),
+    }
 }
 
 fn draw_overview(frame: &mut Frame, area: Rect, app: &TuiApp) {
@@ -492,51 +561,6 @@ fn draw_cache(frame: &mut Frame, area: Rect, app: &TuiApp) {
     frame.render_widget(widget, area);
 }
 
-fn draw_backup(frame: &mut Frame, area: Rect, app: &TuiApp) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(6), Constraint::Min(0)])
-        .split(area);
-
-    let excludes = if app.config.backup.excludes.is_empty() {
-        "none".to_owned()
-    } else {
-        app.config.backup.excludes.join(", ")
-    };
-    let summary = Paragraph::new(vec![
-        Line::from(format!(
-            "Engine: native  Schedule: {}",
-            app.config.backup.schedule
-        )),
-        Line::from(format!("Repo folder: {}", app.config.backup.repo_folder)),
-        Line::from(format!(
-            "Password file: {}",
-            app.config.backup.password_file.display()
-        )),
-        Line::from(format!("Excludes: {excludes}")),
-    ])
-    .block(Block::default().borders(Borders::ALL).title("Backup"))
-    .wrap(Wrap { trim: true });
-    frame.render_widget(summary, chunks[0]);
-
-    let items: Vec<ListItem> = if app.config.backup.sources.is_empty() {
-        vec![ListItem::new("No backup sources configured.")]
-    } else {
-        app.config
-            .backup
-            .sources
-            .iter()
-            .map(|s| ListItem::new(s.display().to_string()))
-            .collect()
-    };
-    let list = List::new(items).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .title("Backup Sources"),
-    );
-    frame.render_widget(list, chunks[1]);
-}
-
 fn draw_auth_plan(frame: &mut Frame, area: Rect, app: &TuiApp) {
     let mode = match app.auth_plan.mode {
         AuthMode::PersonalOAuth => "personal_oauth",
@@ -643,7 +667,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+        let _ = execute!(stdout, DisableBracketedPaste, LeaveAlternateScreen, Show);
     }
 }
 
@@ -655,30 +679,11 @@ pub fn run_tui(cfg: AppConfig, config_path: PathBuf, systemd_dir: PathBuf) -> an
     enable_raw_mode()?;
     let _guard = TerminalGuard;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, Hide)?;
+    execute!(stdout, EnterAlternateScreen, Hide, EnableBracketedPaste)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
-    let mut app = TuiApp::new(&cfg, config_path, systemd_dir, Arc::clone(&runner));
-
-    loop {
-        terminal.draw(|frame| draw(frame, &app))?;
-        if event::poll(Duration::from_millis(250))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if key.code == KeyCode::Char('r') {
-                    app.refresh(Arc::clone(&runner));
-                    continue;
-                }
-                if handle_key(&mut app, key.code) {
-                    break;
-                }
-            }
-        }
-    }
+    worker::run(&mut terminal, cfg, config_path, systemd_dir)?;
 
     terminal.show_cursor()?;
     Ok(())
@@ -713,9 +718,10 @@ mod tests {
     }
 
     #[test]
-    fn tui_renders_all_five_tabs_at_80x24_without_panic() {
+    fn tui_renders_all_tabs_at_80x24_without_panic() {
         let dir = tempdir().unwrap();
         let cfg = sample_config(dir.path());
+        cfg.save(&dir.path().join("config.toml")).unwrap();
         let runner = Arc::new(MockRunner::default());
         let mut app = TuiApp::new(
             &cfg,
@@ -728,9 +734,10 @@ mod tests {
         let expected_markers = [
             (Tab::Overview, "Partitions"),
             (Tab::Cache, "Cache directory"),
-            (Tab::Backup, "Backup Sources"),
+            (Tab::Backup, "No jobs"),
             (Tab::AuthPlan, "Auth Plan"),
             (Tab::Doctor, "Doctor"),
+            (Tab::Settings, "Profile label"),
         ];
 
         for (expected_tab, marker) in expected_markers {
@@ -774,7 +781,11 @@ mod tests {
         assert!(!handle_key(&mut app, KeyCode::Char('5')));
         assert_eq!(app.active_tab, Tab::Doctor);
         assert!(!handle_key(&mut app, KeyCode::Tab));
+        assert_eq!(app.active_tab, Tab::Settings);
+        assert!(!handle_key(&mut app, KeyCode::Tab));
         assert_eq!(app.active_tab, Tab::Overview);
+        assert!(!handle_key(&mut app, KeyCode::BackTab));
+        assert_eq!(app.active_tab, Tab::Settings);
         assert!(!handle_key(&mut app, KeyCode::BackTab));
         assert_eq!(app.active_tab, Tab::Doctor);
         assert!(!handle_key(&mut app, KeyCode::Char('1')));
@@ -823,7 +834,7 @@ mod tests {
 
         for (w, h) in [(20, 8), (10, 5)] {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
-            for _ in 0..5 {
+            for _ in Tab::ALL {
                 terminal.draw(|frame| draw(frame, &app)).unwrap();
                 handle_key(&mut app, KeyCode::Tab);
             }

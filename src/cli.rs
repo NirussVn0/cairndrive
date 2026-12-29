@@ -182,11 +182,28 @@ enum PartitionCommand {
 
 #[derive(Debug, Subcommand)]
 enum BackupCommand {
+    /// List local jobs, independent of Drive access.
+    Jobs,
+    /// Inspect a job's selection without writing to Drive.
+    Preview { job: String },
+    /// Bind a job to the authorized Drive identity, private folder and backup key.
+    Bind { job: String },
+    /// Install the selected timer, or turn it off if the job has no schedule.
+    Schedule { job: String },
+    /// Report actual timer status and the last verified receipt.
+    Status { job: String },
+    /// Restore into temporary storage and verify a snapshot.
+    Verify { snapshot: String },
     /// Run a native backup (or validate the sources without writing with --dry-run).
     /// Exclusions are exact source-basename-relative subtree paths, not globs.
     Run {
         #[arg(long)]
         dry_run: bool,
+        /// Run a named packed job instead of the raw configured directories.
+        #[arg(long)]
+        job: Option<String>,
+        #[arg(long, requires = "job", conflicts_with = "dry_run", hide = true)]
+        approved: Option<String>,
     },
     /// Resume a definitely unsent snapshot, or verify a possibly sent one.
     Reconcile,
@@ -208,6 +225,9 @@ enum BackupCommand {
         /// New directory to publish under an existing parent directory.
         #[arg(long)]
         destination: PathBuf,
+        /// Expand a named backup pack safely into the new destination.
+        #[arg(long)]
+        unpack: bool,
     },
 }
 
@@ -600,6 +620,18 @@ async fn run_native<T: Send + 'static>(
     }
 }
 
+async fn run_job(
+    path: PathBuf,
+    action: crate::jobs::Action,
+    approval: Option<String>,
+) -> Result<String> {
+    tokio::task::spawn_blocking(move || {
+        crate::jobs::execute_approved(&path, action, approval.as_deref())
+    })
+    .await
+    .map_err(|_| anyhow!("job interrupted; inspect the journal before retrying"))?
+}
+
 pub async fn execute(cli: Cli, runner: Arc<dyn CommandRunner>) -> Result<String> {
     let stdin = io::stdin();
     let is_terminal = stdin.is_terminal();
@@ -860,7 +892,12 @@ async fn execute_with_auth_input(
             })?;
             Ok("unmount completed".into())
         }
-        Command::Backup { command: BackupCommand::Run { dry_run } } => {
+        Command::Backup { command: BackupCommand::Jobs } => crate::jobs::list(&config_path),
+        Command::Backup { command: BackupCommand::Run { job: Some(id), dry_run, approved } } => {
+            let action = if dry_run {crate::jobs::Action::Preview(id)} else {crate::jobs::Action::Run(id)};
+            run_job(config_path, action, approved).await
+        }
+        Command::Backup { command: BackupCommand::Run { dry_run, job: None, .. } } => {
             run_native("backup failed; check the authorization, source paths, exclusions, repository, and password file", move || crate::native::runtime::backup(&cfg, &config_path, dry_run)).await
         }
         Command::Backup { command: BackupCommand::Reconcile } => {
@@ -903,10 +940,16 @@ async fn execute_with_auth_input(
             }
             Ok(format_discard_status(status).into())
         }
+        Command::Backup { command: BackupCommand::Preview { job } } => run_job(config_path, crate::jobs::Action::Preview(job), None).await,
+        Command::Backup { command: BackupCommand::Bind { job } } => run_job(config_path, crate::jobs::Action::Bind(job), None).await,
+        Command::Backup { command: BackupCommand::Schedule { job } } => run_job(config_path, crate::jobs::Action::Schedule(job), None).await,
+        Command::Backup { command: BackupCommand::Status { job } } => run_job(config_path, crate::jobs::Action::Status(job), None).await,
+        Command::Backup { command: BackupCommand::Verify { snapshot } } => run_job(config_path, crate::jobs::Action::Verify(snapshot), None).await,
         Command::Backup { command: BackupCommand::Snapshots { after } } => {
             run_native("listing snapshots failed; check the snapshot cursor, authorization, native repository, and password file", move || crate::native::runtime::snapshots(&cfg, &config_path, after.as_deref())).await
         }
-        Command::Backup { command: BackupCommand::Restore { snapshot, destination } } => {
+        Command::Backup { command: BackupCommand::Restore { snapshot, destination, unpack: true } } => run_job(config_path, crate::jobs::Action::Restore {snapshot,destination},None).await,
+        Command::Backup { command: BackupCommand::Restore { snapshot, destination, unpack: false } } => {
             run_native("restore failed; the destination must not exist and its parent must exist; check the snapshot, authorization, and repository, and preserve any staging data for recovery", move || crate::native::runtime::restore(&cfg, &config_path, &snapshot, &destination)).await?;
             Ok("restore completed".into())
         }

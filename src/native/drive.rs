@@ -9,10 +9,12 @@
 use reqwest::blocking::{Client, Request, RequestBuilder, Response};
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use zeroize::Zeroizing;
 
 const FOLDER_MIME: &str = "application/vnd.google-apps.folder";
 const SHORTCUT_MIME: &str = "application/vnd.google-apps.shortcut";
@@ -177,6 +179,9 @@ struct WireFile {
     trashed: bool,
     #[serde(default)]
     app_properties: HashMap<String, String>,
+    owned_by_me: Option<bool>,
+    shared: Option<bool>,
+    drive_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -197,7 +202,7 @@ struct Ids {
 pub struct DriveClient {
     http: Client,
     base: reqwest::Url,
-    token: Arc<dyn Fn() -> anyhow::Result<String> + Send + Sync>,
+    token: Arc<dyn Fn() -> anyhow::Result<Zeroizing<String>> + Send + Sync>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -345,7 +350,7 @@ impl DriveClient {
         Ok(Self {
             http,
             base,
-            token: Arc::new(provider),
+            token: Arc::new(move || provider().map(Zeroizing::new)),
         })
     }
 
@@ -355,14 +360,19 @@ impl DriveClient {
             .map_err(|_| DriveError::Protocol("invalid endpoint"))
     }
 
-    fn authorize(&self, request: RequestBuilder) -> DriveResult<Request> {
+    fn access_token(&self) -> DriveResult<Zeroizing<String>> {
         let token =
             (self.token)().map_err(|_| DriveError::Authentication("token provider failed"))?;
         if token.is_empty() {
             return Err(DriveError::Authentication("empty token"));
         }
+        Ok(token)
+    }
+
+    fn authorize(&self, request: RequestBuilder) -> DriveResult<Request> {
+        let token = self.access_token()?;
         request
-            .bearer_auth(token)
+            .bearer_auth(token.as_str())
             .build()
             .map_err(|_| DriveError::Protocol("building authorized request failed"))
     }
@@ -374,7 +384,66 @@ impl DriveClient {
             .map_err(|_| DriveError::Transport("request failed"))
     }
 
-    fn canonical_folder(&self, folder: &DriveFolder) -> DriveResult<DriveFolder> {
+    fn user_identity(&self, token: &str) -> DriveResult<String> {
+        #[derive(Deserialize)]
+        struct About {
+            user: User,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct User {
+            permission_id: String,
+        }
+        let url = self.endpoint("/drive/v3/about")?;
+        let request = self
+            .http
+            .get(url)
+            .query(&[("fields", "user(permissionId)")]);
+        let about: About = json_response(
+            request
+                .bearer_auth(token)
+                .send()
+                .map_err(|_| DriveError::Transport("checking Drive user failed"))?,
+        )?;
+        if !valid_id(&about.user.permission_id) {
+            return Err(DriveError::Protocol("invalid Drive user identity"));
+        }
+        Ok(format!("{:x}", Sha256::digest(about.user.permission_id)))
+    }
+
+    /// Bind the identity to the exact bearer used for requests, not just the
+    /// token file. A refreshed or replaced bearer needs its own proof.
+    pub(super) fn checked_user(&self, expected: Option<&str>) -> DriveResult<(Self, String)> {
+        let token = self.access_token()?;
+        let identity = self.user_identity(&token)?;
+        if expected.is_some_and(|id| id != identity) {
+            return Err(DriveError::Authentication(
+                "Drive user does not match the job pin",
+            ));
+        }
+        let source = self.clone();
+        let verified = Mutex::new(token);
+        let user = identity.clone();
+        let mut checked = self.clone();
+        checked.token = Arc::new(move || {
+            let token = source.access_token()?;
+            let mut previous = verified
+                .lock()
+                .map_err(|_| DriveError::Authentication("Drive identity lock failed"))?;
+            if token.as_str() != previous.as_str() {
+                if source.user_identity(&token)? != user {
+                    return Err(
+                        DriveError::Authentication("Drive user changed during the job").into(),
+                    );
+                }
+                *previous = Zeroizing::new(token.to_string());
+            }
+            Ok(token)
+        });
+        Ok((checked, identity))
+    }
+
+    pub(super) fn canonical_folder(&self, folder: &DriveFolder) -> DriveResult<DriveFolder> {
         if folder.id.as_str() != "root" {
             return Ok(folder.clone());
         }
@@ -413,6 +482,15 @@ impl DriveClient {
         parent: &DriveFolder,
         name: Option<&str>,
     ) -> DriveResult<Vec<DriveFile>> {
+        self.list_children_with_policy(parent, name, false)
+    }
+
+    fn list_children_with_policy(
+        &self,
+        parent: &DriveFolder,
+        name: Option<&str>,
+        private: bool,
+    ) -> DriveResult<Vec<DriveFile>> {
         if !valid_id(parent.id.as_str()) {
             return Err(DriveError::Protocol("invalid parent ID"));
         }
@@ -425,7 +503,12 @@ impl DriveClient {
             let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
             query.push_str(&format!(" and name = '{escaped}'"));
         }
-        let fields = format!("nextPageToken,incompleteSearch,files({FIELDS})");
+        let privacy_fields = if private {
+            ",ownedByMe,shared,driveId"
+        } else {
+            ""
+        };
+        let fields = format!("nextPageToken,incompleteSearch,files({FIELDS}{privacy_fields})");
         let mut page_token = None::<String>;
         let mut seen_tokens = HashSet::new();
         let mut seen_ids = HashSet::new();
@@ -448,6 +531,15 @@ impl DriveClient {
                 if name.is_some_and(|name| file.name != name) {
                     continue;
                 }
+                if private
+                    && (file.owned_by_me != Some(true)
+                        || file.shared != Some(false)
+                        || file.drive_id.is_some())
+                {
+                    return Err(DriveError::Conflict(
+                        "backup folder must be private and owned by the Drive user",
+                    ));
+                }
                 let file = wire_file(file, &parent.id)?;
                 if !seen_ids.insert(file.id.clone()) {
                     return Err(DriveError::Conflict("duplicate ID in listing"));
@@ -468,17 +560,25 @@ impl DriveClient {
     pub fn resolve_root(&self, path: &[&str]) -> DriveResult<DriveFolder> {
         let mut parent = self.canonical_folder(&DriveFolder::my_drive())?;
         for component in path {
-            validate_name(component)?;
-            let mut matches = self
-                .list_matching_children(&parent, Some(component))?
-                .into_iter();
-            let found = matches.next().ok_or(DriveError::NotFound("folder"))?;
-            if matches.next().is_some() || !found.is_folder() || found.generation.is_some() {
-                return Err(DriveError::Conflict("ambiguous folder or shortcut"));
-            }
-            parent = found.as_folder()?;
+            parent = self.root_child(&parent, component, false)?;
         }
         Ok(parent)
+    }
+
+    pub(super) fn root_child(
+        &self,
+        parent: &DriveFolder,
+        name: &str,
+        private: bool,
+    ) -> DriveResult<DriveFolder> {
+        let mut matches = self
+            .list_children_with_policy(parent, Some(name), private)?
+            .into_iter();
+        let found = matches.next().ok_or(DriveError::NotFound("folder"))?;
+        if matches.next().is_some() || !found.is_folder() || found.generation.is_some() {
+            return Err(DriveError::Conflict("ambiguous folder or shortcut"));
+        }
+        found.as_folder()
     }
 
     /// Resolve every generation, including a unique tombstone head.
@@ -721,7 +821,7 @@ impl DriveClient {
     pub fn commit_upload(&self, pending: &PendingUpload, content: &[u8]) -> DriveResult<DriveFile> {
         self.preflight_upload(pending, content)?;
         let request = self.prepare_upload_request(pending, content)?;
-        self.send_preflighted_upload(pending, content, request)
+        self.send_preflighted_upload(pending, content, request, || Ok(()))
     }
 
     pub(crate) fn preflight_upload(
@@ -773,6 +873,7 @@ impl DriveClient {
         pending: &PendingUpload,
         content: &[u8],
         request: Request,
+        check_before_content: impl Fn() -> DriveResult<()>,
     ) -> DriveResult<DriveFile> {
         let ambiguous = || DriveError::Ambiguous(pending.id.clone());
         let response = self.http.execute(request).map_err(|_| ambiguous())?;
@@ -799,6 +900,7 @@ impl DriveClient {
         let mut offset = 0usize;
         let mut stalled = 0usize;
         while offset < content.len() {
+            check_before_content()?;
             let end = offset.saturating_add(CHUNK).min(content.len());
             let request = self
                 .http
@@ -1134,6 +1236,106 @@ mod tests {
 
     fn client(url: &str) -> DriveClient {
         DriveClient::with_base_url(url, || Ok("test-token".into())).unwrap()
+    }
+
+    fn json_step(path: &'static str, body: &str) -> Step {
+        Step {
+            method: "GET",
+            path,
+            response: response("200 OK", "", body),
+            body: None,
+        }
+    }
+
+    #[test]
+    fn checked_user_rejects_another_account_before_folder_lookup() {
+        let (url, _, handle) = server(vec![json_step(
+            "/drive/v3/about?",
+            r#"{"user":{"permissionId":"other-user"}}"#,
+        )]);
+        let expected = format!("{:x}", Sha256::digest(b"known-user"));
+        assert!(matches!(
+            client(&url).checked_user(Some(&expected)),
+            Err(DriveError::Authentication(_))
+        ));
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn checked_user_revalidates_changed_bearer_but_not_unchanged_tokens() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let known = r#"{"user":{"permissionId":"known-user"}}"#;
+        let (url, requests, handle) = server(vec![
+            json_step("/drive/v3/about?", known),
+            json_step("/drive/v3/files?", r#"{"files":[]}"#),
+            json_step("/drive/v3/about?", known),
+            json_step("/drive/v3/files?", r#"{"files":[]}"#),
+            json_step(
+                "/drive/v3/about?",
+                r#"{"user":{"permissionId":"other-user"}}"#,
+            ),
+        ]);
+        let count = AtomicUsize::new(0);
+        let drive = DriveClient::with_base_url(&url, move || {
+            Ok(match count.fetch_add(1, Ordering::SeqCst) {
+                0 | 1 => "initial",
+                2 => "refresh",
+                _ => "replaced",
+            }
+            .into())
+        })
+        .unwrap();
+        let (checked, _) = drive.checked_user(None).unwrap();
+        let root = DriveFolder {
+            id: FileId("folder".into()),
+        };
+        checked.list_children(&root).unwrap();
+        checked.list_children(&root).unwrap();
+        assert!(matches!(
+            checked.list_children(&root),
+            Err(DriveError::Authentication(_))
+        ));
+        handle.join().unwrap();
+        assert!(requests.lock().unwrap()[0].contains("user%28permissionId%29"));
+    }
+
+    #[test]
+    fn job_root_rejects_unowned_shared_moved_duplicate_and_incomplete_folders() {
+        let folder = serde_json::json!({
+            "id":"repo", "name":"work", "mimeType": FOLDER_MIME, "parents":["area"],
+            "version":"1", "trashed":false, "ownedByMe":true, "shared":false
+        });
+        let mut cases = Vec::new();
+        for (field, value) in [
+            ("ownedByMe", serde_json::json!(false)),
+            ("shared", serde_json::json!(true)),
+            ("shared", serde_json::Value::Null),
+            ("driveId", serde_json::json!("shared-drive")),
+            ("parents", serde_json::json!(["elsewhere"])),
+        ] {
+            let mut changed = folder.clone();
+            changed[field] = value;
+            cases.push(serde_json::json!({"files":[changed]}));
+        }
+        let mut other = folder.clone();
+        other["id"] = "different".into();
+        cases.push(serde_json::json!({"files":[folder, other]}));
+        cases.push(serde_json::json!({"files":[folder], "incompleteSearch":true}));
+        let (url, requests, handle) = server(
+            cases
+                .iter()
+                .map(|case| json_step("/drive/v3/files?", &case.to_string()))
+                .collect(),
+        );
+        let drive = client(&url);
+        let parent = DriveFolder {
+            id: FileId("area".into()),
+        };
+        for _ in cases {
+            assert!(drive.root_child(&parent, "work", true).is_err());
+        }
+        handle.join().unwrap();
+        assert!(requests.lock().unwrap()[0].contains("ownedByMe"));
     }
 
     #[test]

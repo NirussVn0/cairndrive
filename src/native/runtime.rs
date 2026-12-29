@@ -1,5 +1,8 @@
 use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs,
     io::Read,
     os::unix::{
@@ -61,7 +64,7 @@ fn client(cfg: &AppConfig, config_path: &Path) -> Result<DriveClient> {
 fn password(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let mut file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .context("opening private backup password file")?;
     let meta = file.metadata()?;
@@ -91,53 +94,97 @@ fn password(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
 
 type RootGuard = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 
+/// A private sidecar identity, never an OAuth credential or a repository key.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobPin {
+    user: String,
+    ancestry: Vec<DriveFolder>,
+    password_salt: [u8; 16],
+    password_fingerprint: [u8; 32],
+}
+
+impl std::fmt::Debug for JobPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobPin").finish_non_exhaustive()
+    }
+}
+
+impl JobPin {
+    fn fingerprint(password: &[u8], salt: &[u8; 16]) -> Result<[u8; 32]> {
+        let key = repository::derive_key(password, salt)?;
+        let mut digest = Sha256::new();
+        digest.update(b"cairndrive job password pin v1\0");
+        digest.update(&key[..]);
+        Ok(digest.finalize().into())
+    }
+}
+
+fn root_paths(cfg: &AppConfig) -> Vec<String> {
+    std::iter::once(cfg.backup.repo_folder.clone())
+        .chain(cfg.partitions.iter().map(|part| part.drive_folder.clone()))
+        .collect()
+}
+
+fn resolve_roots(
+    drive: &DriveClient,
+    paths: &[String],
+    private_backup: bool,
+) -> Result<Vec<Vec<DriveFolder>>> {
+    let root = drive.canonical_folder(&DriveFolder::my_drive())?;
+    let mut children: HashMap<_, DriveFolder> = HashMap::new();
+    let mut chains: Vec<Vec<DriveFolder>> = Vec::with_capacity(paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        let mut parent = root.clone();
+        let mut chain = vec![root.clone()];
+        for component in path.split('/') {
+            let child = children.entry((parent.id().clone(), component));
+            parent = match child {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => entry
+                    .insert(drive.root_child(&parent, component, private_backup && i == 0)?)
+                    .clone(),
+            };
+            if chain.contains(&parent) {
+                bail!("configured Drive root has cyclic ancestry");
+            }
+            chain.push(parent.clone());
+        }
+        let leaf = chain.last().context("empty Drive root")?;
+        if chains.iter().any(|other| {
+            other.contains(leaf) || other.last().is_some_and(|folder| chain.contains(folder))
+        }) {
+            bail!("configured Drive roots overlap by folder identity");
+        }
+        chains.push(chain);
+    }
+    Ok(chains)
+}
+
+fn guarded_roots(
+    drive: DriveClient,
+    paths: Vec<String>,
+    expected: Vec<Vec<DriveFolder>>,
+    private_backup: bool,
+) -> RootGuard {
+    Arc::new(move || {
+        if resolve_roots(&drive, &paths, private_backup)? != expected {
+            bail!("configured Drive root identity or ancestry changed");
+        }
+        Ok(())
+    })
+}
+
 /// Checks each configured path by stable folder identity, including all ancestors.
 /// Drive offers no atomic lock against a move after this check.
 pub fn root_guard(drive: DriveClient, cfg: &AppConfig) -> Result<(Vec<DriveFolder>, RootGuard)> {
-    fn resolve(drive: &DriveClient, paths: &[String]) -> Result<Vec<Vec<DriveFolder>>> {
-        paths
-            .iter()
-            .map(|path| {
-                let mut components = Vec::new();
-                let mut chain = Vec::new();
-                for component in path.split('/') {
-                    components.push(component);
-                    chain.push(drive.resolve_root(&components)?);
-                }
-                Ok(chain)
-            })
-            .collect()
-    }
-    fn validate(chains: &[Vec<DriveFolder>]) -> Result<()> {
-        for (index, chain) in chains.iter().enumerate() {
-            let leaf = chain.last().context("empty Drive root")?;
-            for other in chains.iter().skip(index + 1) {
-                let other_leaf = other.last().context("empty Drive root")?;
-                if chain.contains(other_leaf) || other.contains(leaf) {
-                    bail!("configured Drive roots overlap by folder identity");
-                }
-            }
-        }
-        Ok(())
-    }
-    let paths: Vec<String> = std::iter::once(cfg.backup.repo_folder.clone())
-        .chain(cfg.partitions.iter().map(|part| part.drive_folder.clone()))
-        .collect();
-    let expected = resolve(&drive, &paths)?;
-    validate(&expected)?;
+    let paths = root_paths(cfg);
+    let expected = resolve_roots(&drive, &paths, false)?;
     let roots = expected
         .iter()
         .map(|chain| chain.last().expect("validated nonempty root").clone())
         .collect();
-    let guard = Arc::new(move || {
-        let current = resolve(&drive, &paths)?;
-        validate(&current)?;
-        if current != expected {
-            bail!("configured Drive root identity or ancestry changed");
-        }
-        Ok(())
-    });
-    Ok((roots, guard))
+    Ok((roots, guarded_roots(drive, paths, expected, false)))
 }
 
 fn store(cfg: &AppConfig, config_path: &Path) -> Result<DriveStore> {
@@ -216,6 +263,95 @@ fn reconciled_store(cfg: &AppConfig, config_path: &Path) -> Result<DriveStore> {
     Ok(store)
 }
 
+/// Confirm ownership and scope before creating a local pin. Does not write to Drive.
+pub fn bind_job(cfg: &AppConfig, config_path: &Path) -> Result<JobPin> {
+    let secret = password(&cfg.backup.password_file)?;
+    let password_salt = repository::random_bytes::<16>()?;
+    let password_fingerprint = JobPin::fingerprint(&secret, &password_salt)?;
+    let (drive, user) = client(cfg, config_path)?.checked_user(None)?;
+    let ancestry = resolve_roots(&drive, &root_paths(cfg), true)?.remove(0);
+    Ok(JobPin {
+        user,
+        ancestry,
+        password_salt,
+        password_fingerprint,
+    })
+}
+
+fn check_job_password(pin: &JobPin, secret: &[u8]) -> Result<()> {
+    if JobPin::fingerprint(secret, &pin.password_salt)? != pin.password_fingerprint {
+        bail!("backup password does not match the job pin");
+    }
+    Ok(())
+}
+
+/// Check an existing binding without publishing or changing profile settings.
+pub fn verify_pin(cfg: &AppConfig, config_path: &Path, pin: &JobPin) -> Result<()> {
+    verified_job_store(cfg, config_path, pin).map(|_| ())
+}
+
+fn verified_job_store(
+    cfg: &AppConfig,
+    config_path: &Path,
+    pin: &JobPin,
+) -> Result<(Zeroizing<Vec<u8>>, DriveStore)> {
+    let secret = password(&cfg.backup.password_file)?;
+    check_job_password(pin, &secret)?;
+    let store = job_store(client(cfg, config_path)?, cfg, pin)?;
+    Ok((secret, store))
+}
+
+fn job_store(drive: DriveClient, cfg: &AppConfig, pin: &JobPin) -> Result<DriveStore> {
+    let (drive, _) = drive.checked_user(Some(&pin.user))?;
+    let paths = root_paths(cfg);
+    let expected = resolve_roots(&drive, &paths, true)?;
+    if expected[0] != pin.ancestry {
+        bail!("backup Drive folder identity or ancestry does not match the job pin");
+    }
+    let root = expected[0]
+        .last()
+        .context("empty backup Drive root")?
+        .clone();
+    let guard = guarded_roots(drive.clone(), paths, expected, true);
+    Ok(DriveStore::guarded(drive, root, guard))
+}
+
+/// Publish a staged job payload using the checked repository and native journal.
+/// The caller still must restore and compare bytes before issuing a receipt.
+pub fn publish_job(
+    cfg: &AppConfig,
+    config_path: &Path,
+    pin: &JobPin,
+    source: &Path,
+) -> Result<String> {
+    if source.file_name() != Some(std::ffi::OsStr::new("payload")) {
+        bail!("job snapshot source must be named payload");
+    }
+    let source = source.to_path_buf();
+    let sources = std::slice::from_ref(&source);
+    validate_job_sources(cfg, sources)?;
+    let (secret, store) = verified_job_store(cfg, config_path, pin)?;
+    let store = store.with_manifest_journal(&manifest_journal_path(config_path)?)?;
+    store.reconcile_before_job()?;
+    backup::create_snapshot_from_sources(&store, &secret, sources, &[], false)?
+        .context("job snapshot was not published")
+}
+
+pub fn restore_job(
+    cfg: &AppConfig,
+    config_path: &Path,
+    pin: &JobPin,
+    snapshot: &str,
+    destination: &Path,
+) -> Result<()> {
+    if !repository::valid_id(snapshot) {
+        bail!("invalid snapshot identifier");
+    }
+    check_restore_destination(destination)?;
+    let (secret, store) = verified_job_store(cfg, config_path, pin)?;
+    backup::restore_snapshot(&store, &secret, snapshot, destination)
+}
+
 pub fn mount(cfg: &AppConfig, config_path: &Path, name: &str) -> Result<()> {
     let index = cfg
         .partitions
@@ -289,6 +425,53 @@ struct LocalMount {
 }
 
 fn validate_backup_sources(cfg: &AppConfig) -> Result<()> {
+    validate_sources(cfg, &cfg.backup.sources, false)
+}
+
+/// Reject overlap through canonical paths and bind aliases as well as nested mounts.
+pub fn validate_job_sources(cfg: &AppConfig, sources: &[PathBuf]) -> Result<()> {
+    validate_sources(cfg, sources, true)
+}
+
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+fn resolve_cache_path(path: &Path) -> Result<PathBuf> {
+    let mut ancestor = path;
+    let mut suffix = Vec::new();
+    loop {
+        match fs::canonicalize(ancestor) {
+            Ok(mut resolved) => {
+                if !fs::metadata(&resolved)?.is_dir() {
+                    bail!("backup cache path is not a directory");
+                }
+                resolved.extend(suffix.into_iter().rev());
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match fs::symlink_metadata(ancestor) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => bail!("cannot verify backup cache path"),
+                }
+                suffix.push(
+                    ancestor
+                        .file_name()
+                        .context("cannot verify backup cache name")?,
+                );
+                ancestor = ancestor
+                    .parent()
+                    .context("cannot verify backup cache parent")?;
+            }
+            Err(error) => return Err(error).context("cannot verify backup cache path"),
+        }
+    }
+}
+
+fn validate_sources(cfg: &AppConfig, sources: &[PathBuf], job: bool) -> Result<()> {
+    if sources.is_empty() {
+        return Ok(());
+    }
     let mountinfo = fs::read_to_string("/proc/self/mountinfo")
         .context("reading mount table for backup safety")?;
     let mut mounts = Vec::new();
@@ -308,6 +491,15 @@ fn validate_backup_sources(cfg: &AppConfig) -> Result<()> {
             point,
         });
     }
+    validate_sources_on_mounts(cfg, sources, job, &mounts)
+}
+
+fn validate_sources_on_mounts(
+    cfg: &AppConfig,
+    sources: &[PathBuf],
+    job: bool,
+    mounts: &[LocalMount],
+) -> Result<()> {
     let locate = |path: &Path| -> Result<(&LocalMount, PathBuf)> {
         let mount = mounts
             .iter()
@@ -333,7 +525,15 @@ fn validate_backup_sources(cfg: &AppConfig) -> Result<()> {
         let (mount, root) = locate(&path)?;
         partitions.push((path, &mount.device, root));
     }
-    for source in &cfg.backup.sources {
+    let cache = if job {
+        let path = resolve_cache_path(&cfg.cache.dir)?;
+        let (mount, root) = locate(&path)?;
+        Some((path, &mount.device, root))
+    } else {
+        None
+    };
+    let mut seen: Vec<(PathBuf, &String, PathBuf)> = Vec::new();
+    for source in sources {
         let path = fs::canonicalize(source)
             .with_context(|| format!("cannot verify backup source {}", source.display()))?;
         if !fs::metadata(&path)?.is_dir() {
@@ -341,20 +541,40 @@ fn validate_backup_sources(cfg: &AppConfig) -> Result<()> {
         }
         let (source_mount, source_root) = locate(&path)?;
         for (partition, device, root) in &partitions {
-            if path.starts_with(partition)
-                || partition.starts_with(&path)
-                || (&source_mount.device == *device
-                    && (source_root.starts_with(root) || root.starts_with(&source_root)))
+            if paths_overlap(&path, partition)
+                || (&source_mount.device == *device && paths_overlap(&source_root, root))
             {
                 bail!("backup source overlaps a partition mount");
             }
             for nested in mounts.iter().filter(|m| m.point.starts_with(&path)) {
-                if &nested.device == *device
-                    && (nested.root.starts_with(root) || root.starts_with(&nested.root))
-                {
+                if &nested.device == *device && paths_overlap(&nested.root, root) {
                     bail!("backup source contains a partition mount alias");
                 }
             }
+        }
+        if let Some((cache, device, root)) = &cache {
+            if paths_overlap(&path, cache)
+                || (&source_mount.device == *device && paths_overlap(&source_root, root))
+                || mounts.iter().any(|nested| {
+                    nested.point.starts_with(&path)
+                        && &nested.device == *device
+                        && paths_overlap(&nested.root, root)
+                })
+            {
+                bail!("job source overlaps the backup cache");
+            }
+        }
+        if job {
+            if mounts.iter().any(|mount| mount.point.starts_with(&path)) {
+                bail!("job source is a mount point or contains a nested mount");
+            }
+            if seen.iter().any(|(prior, device, root)| {
+                paths_overlap(&path, prior)
+                    || (&source_mount.device == *device && paths_overlap(&source_root, root))
+            }) {
+                bail!("job sources overlap");
+            }
+            seen.push((path, &source_mount.device, source_root));
         }
     }
     Ok(())
@@ -395,12 +615,17 @@ pub fn snapshots(cfg: &AppConfig, config_path: &Path, after: Option<&str>) -> Re
     )?)
 }
 
-pub fn restore(cfg: &AppConfig, config_path: &Path, id: &str, destination: &Path) -> Result<()> {
+fn check_restore_destination(destination: &Path) -> Result<()> {
     match fs::symlink_metadata(destination) {
         Ok(_) => bail!("restore destination already exists"),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(anyhow!(error).context("checking restore destination")),
     }
+    Ok(())
+}
+
+pub fn restore(cfg: &AppConfig, config_path: &Path, id: &str, destination: &Path) -> Result<()> {
+    check_restore_destination(destination)?;
     let secret = password(&cfg.backup.password_file)?;
     let store = store(cfg, config_path)?;
     backup::restore_snapshot(&store, &secret, id, destination)
@@ -409,6 +634,72 @@ pub fn restore(cfg: &AppConfig, config_path: &Path, id: &str, destination: &Path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_password_rejects_pin_before_opening_the_oauth_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default_for_home(temp.path());
+        let pin = JobPin {
+            user: "fixture".into(),
+            ancestry: vec![DriveFolder::my_drive()],
+            password_salt: [7; 16],
+            password_fingerprint: JobPin::fingerprint(b"fixture secret", &[7; 16]).unwrap(),
+        };
+        cfg.backup.password_file = temp.path().join("password");
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&cfg.backup.password_file)
+            .unwrap()
+            .write_all(b"wrong secret")
+            .unwrap();
+        let error = verify_pin(&cfg, &temp.path().join("absent-config"), &pin).unwrap_err();
+        assert!(error.to_string().contains("password does not match"));
+    }
+
+    #[test]
+    fn job_source_rejects_cache_alias_pairwise_overlap_and_nested_mount() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default_for_home(temp.path());
+        cfg.partitions.clear();
+        let cache_parent = temp.path().join("state");
+        fs::create_dir(&cache_parent).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&cache_parent, &alias).unwrap();
+        cfg.cache.dir = alias.join("future-cache");
+        assert!(validate_job_sources(&cfg, &[cache_parent])
+            .unwrap_err()
+            .to_string()
+            .contains("overlaps the backup cache"));
+
+        let source = temp.path().join("source");
+        let child = source.join("child");
+        fs::create_dir_all(&child).unwrap();
+        assert!(validate_job_sources(&cfg, &[source.clone(), child.clone()])
+            .unwrap_err()
+            .to_string()
+            .contains("job sources overlap"));
+        validate_job_sources(&cfg, std::slice::from_ref(&source)).unwrap();
+
+        let mounts = [
+            LocalMount {
+                device: "1:1".into(),
+                root: "/".into(),
+                point: "/".into(),
+            },
+            LocalMount {
+                device: "1:2".into(),
+                root: "/".into(),
+                point: child,
+            },
+        ];
+        assert!(validate_sources_on_mounts(&cfg, &[source], true, &mounts)
+            .unwrap_err()
+            .to_string()
+            .contains("nested mount"));
+    }
 
     fn with_recovery_journal(
         phase: &str,

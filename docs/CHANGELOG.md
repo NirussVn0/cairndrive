@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Edit profile labels and named backup jobs in the terminal. Review source selection and timer changes before applying them.
+- Pack code, directories, agent files and optional Harmer exports. Bind jobs to a private Drive destination and record success only after restore verification.
+- Share the cache scan between terminal status and diagnostics. Run scans and backup actions outside the terminal input loop.
+
 ## 0.1.0 — Experimental Linux release
 
 - Install the `cairndrive` executable under `~/.local/bin` using the [online or offline installer](../README.md#quick-start). No root access or Rust toolchain is needed for the prebuilt archive.

@@ -102,6 +102,44 @@ impl DriveStore {
         Ok(self)
     }
 
+    /// A job must not send another manifest while an earlier one is unresolved.
+    /// Reconcile the exact inflight ID read-only, then return it to the operator
+    /// instead of starting a second publication in the same invocation.
+    pub(super) fn reconcile_before_job(&self) -> Result<()> {
+        let journal = self
+            .journal
+            .as_ref()
+            .context("manifest journal is not configured")?;
+        let _guard = journal
+            .mutex
+            .lock()
+            .map_err(|_| anyhow::anyhow!("manifest journal lock is poisoned"))?;
+        let Some(record) = journal.load(&self.root)? else {
+            return journal.sync_absence();
+        };
+        match record.phase {
+            Phase::Prepared => {
+                bail!("a prepared backup publication requires explicit reconciliation")
+            }
+            Phase::Discarded => bail!("an interrupted backup discard requires explicit completion"),
+            Phase::Inflight => {
+                self.check_root()?;
+                self.client
+                    .reconcile_upload(&record.upload, &record.ciphertext)?;
+                self.check_root()?;
+                journal.remove_verified()?;
+                let id = record
+                    .key
+                    .strip_prefix("manifests/")
+                    .filter(|id| super::repository::valid_id(id))
+                    .context(
+                        "reconciled a pending publication; verify it before starting another job",
+                    )?;
+                bail!("reconciled snapshot {id}; verify it before starting another job");
+            }
+        }
+    }
+
     /// Resume a definitely unsent record or reconcile a possibly sent exact ID.
     pub fn reconcile_manifests(&self) -> Result<()> {
         let journal = self
@@ -182,10 +220,12 @@ impl DriveStore {
                     bail!("manifest journal target does not match this repository");
                 }
             }
-            match self
-                .client
-                .send_preflighted_upload(&record.upload, &record.ciphertext, request)
-            {
+            match self.client.send_preflighted_upload(
+                &record.upload,
+                &record.ciphertext,
+                request,
+                || self.check_content_target(),
+            ) {
                 Ok(_) => {}
                 Err(DriveError::Ambiguous(_)) => {
                     self.check_root()?;
@@ -338,7 +378,10 @@ impl DriveStore {
         // Once this rename and directory sync succeed, any crash must recover
         // via reconciliation even if the request has not left this process yet.
         journal.mark_sending(&self.root, key, pending, data)?;
-        match self.client.send_preflighted_upload(pending, data, request) {
+        match self
+            .client
+            .send_preflighted_upload(pending, data, request, || self.check_content_target())
+        {
             Ok(_) => {}
             Err(DriveError::Ambiguous(_)) => {
                 self.check_root()?;
@@ -355,6 +398,12 @@ impl DriveStore {
             guard()?;
         }
         Ok(())
+    }
+
+    fn check_content_target(&self) -> super::drive::DriveResult<()> {
+        self.check_root().map_err(|_| {
+            DriveError::Conflict("repository root could not be verified before sending content")
+        })
     }
 }
 
@@ -396,7 +445,12 @@ impl ObjectStore for DriveStore {
         } else {
             self.check_root()?;
             let pending = self.client.prepare_upload(&self.root, &name, None)?;
-            match self.client.commit_upload(&pending, data) {
+            self.client.preflight_upload(&pending, data)?;
+            let request = self.client.prepare_upload_request(&pending, data)?;
+            match self
+                .client
+                .send_preflighted_upload(&pending, data, request, || self.check_content_target())
+            {
                 Ok(_) => {}
                 Err(DriveError::Ambiguous(_)) => {
                     self.check_root()?;
@@ -776,6 +830,40 @@ mod tests {
     fn manifest_requires_a_journal_before_reserving_an_upload() {
         let (store, server) = store(vec![]);
         assert!(store.create("manifests/one", b"abc").is_err());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn changed_repository_after_session_start_blocks_content_and_keeps_reserved_id() {
+        let mut start = step("POST", "/upload/drive/v3/files?", "");
+        start.headers = "SESSION";
+        let (mut store, server) = store(vec![
+            step("GET", "/drive/v3/files?", page("")),
+            step(
+                "GET",
+                "/drive/v3/files/generateIds?",
+                r#"{"ids":["reserved"]}"#,
+            ),
+            step("GET", "/drive/v3/files?", page("")),
+            start,
+        ]);
+        let checks = std::sync::atomic::AtomicUsize::new(0);
+        store.guard = Some(std::sync::Arc::new(move || {
+            if checks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                bail!("repository moved");
+            }
+            Ok(())
+        }));
+        let temp = tempfile::tempdir().unwrap();
+        let store = store
+            .with_manifest_journal(&temp.path().join("journal"))
+            .unwrap();
+        let error = store.create("manifests/one", b"abc").unwrap_err();
+        assert!(error.to_string().contains("before sending content"));
+        let journal = store.journal.as_ref().unwrap();
+        let record = journal.load(&store.root).unwrap().unwrap();
+        assert_eq!(record.upload.id().as_str(), "reserved");
+        assert!(record.phase == Phase::Inflight);
         server.join().unwrap();
     }
 
@@ -1681,7 +1769,7 @@ mod tests {
         let store = DriveStore::new(client, root.clone())
             .with_manifest_journal(&path)
             .unwrap();
-        assert!(store.reconcile_manifests().is_err());
+        assert!(store.reconcile_before_job().is_err());
         let record = store
             .journal
             .as_ref()
